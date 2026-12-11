@@ -1,0 +1,126 @@
+/**
+ * @file Sources/launcher.alusus
+ * The launcher: the program that calls `start`, which a worker continues running after `start` returns in it.
+ *
+ * The compiler reads a source file as it runs its statements, so when `start` is called, the files being imported are
+ * still open, and the statements after `start` haven't been read yet. A forked worker inherits those descriptors, and
+ * shares their positions with the front process and the other workers: the first worker to read on moves them for all
+ * of them, and the next worker would find the files already read to their end. So `start` records the position of
+ * each open source file, and each worker reopens the file and moves to that position, to read the rest on its own.
+ *
+ * Workers continue from the front process's copy of the launcher, so a change to one of its files needs the front
+ * process to run the program again, with `reexec`.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+import "Srl/Memory";
+
+@merge module Restarter {
+    def JIT_COMPILE_THREAD_OPTION: "jitCompileThread=0";
+    // The highest descriptor checked for open source files.
+    def MAX_SOURCE_FD: 1024;
+
+    // The source files that were open when `start` was called: their descriptors, paths and positions.
+    var sourceFds: Array[Int];
+    var sourcePaths: Array[String];
+    var sourceOffsets: Array[Int[64]];
+    // The project files that were imported when `start` was called, with absolute paths.
+    var launcherFiles: Array[String];
+
+    // Records the launcher's files, and the positions of the source files that are still open.
+    func recordLauncher() {
+        sourceFds.clear();
+        sourcePaths.clear();
+        sourceOffsets.clear();
+        launcherFiles.clear();
+        var empty: String;
+        var files: Array[String] = Core.getImportedFiles();
+        var imported: Array[String];
+        var i: Int;
+        for i = 0, i < files.getLength(), ++i {
+            var path: String = normalizeFile(files(i), empty);
+            imported.add(path);
+            if isProjectFile(path) launcherFiles.add(path);
+        }
+        for i = 3, i < MAX_SOURCE_FD, ++i {
+            var link: String = String.format("/proc/self/fd/%i", i);
+            var target: array[Char, 4096];
+            var length: ArchInt = Posix.readLink(link.buf, target~ptr, 4095);
+            if length <= 0 continue;
+            target(length) = 0;
+            var path: String = String(target~ptr);
+            path = normalizeFile(path, empty);
+            if imported.findPos(path) == -1 continue;
+            var offset: Int[64] = Posix.seek(i, 0, Posix.SEEK_CUR);
+            if offset < 0 continue;
+            sourceFds.add(i);
+            sourcePaths.add(path);
+            sourceOffsets.add(offset);
+        }
+    }
+
+    // Called in a new worker: gives it its own descriptors for the open source files, at the positions they had when
+    // `start` was called.
+    func reopenSourceFiles() {
+        for i: ArchInt = 0, i < sourceFds.getLength(), ++i {
+            var fd: Int = Posix.open(sourcePaths(i).buf, Posix.O_RDONLY);
+            if fd < 0 {
+                log(String.format("Failed to reopen %s", sourcePaths(i).buf).buf);
+                continue;
+            }
+            Posix.seek(fd, sourceOffsets(i), Posix.SEEK_SET);
+            Posix.dup(fd, sourceFds(i));
+            Posix.close(fd);
+        }
+    }
+
+    func isLauncherFile(path: ref[String]): Bool {
+        return launcherFiles.findPos(path) != -1;
+    }
+
+    func getProcessArg(index: Int): CharsPtr {
+        return Process.args~cnt(index)~cast[CharsPtr];
+    }
+
+    // Runs the program again from the start, with `--opt jitCompileThread=0`. Returns only if it fails.
+    func execSelf() {
+        var argv: ptr[array[CharsPtr]] = Memory.alloc(CharsPtr~size * (Process.argCount + 3))~cast[ptr[array[CharsPtr]]];
+        argv~cnt(0) = getProcessArg(0);
+        argv~cnt(1) = "--opt";
+        argv~cnt(2) = JIT_COMPILE_THREAD_OPTION;
+        for i: Int = 1, i < Process.argCount, ++i argv~cnt(i + 2) = getProcessArg(i);
+        argv~cnt(Process.argCount + 2) = 0;
+        Posix.flush(0);
+        Posix.execvp(getProcessArg(0), argv);
+        Memory.free(argv);
+    }
+
+    // The preprocess JIT compiles on a separate thread by default, which doesn't survive fork, so the program must
+    // run with `--opt jitCompileThread=0`. If it wasn't started that way, it's restarted with that option, or exits
+    // if that fails.
+    func ensureForkableJit() {
+        for i: Int = 0, i < Process.optionCount, ++i {
+            if String.compare(Process.options~cnt(i)~cast[CharsPtr], JIT_COMPILE_THREAD_OPTION) == 0 return;
+        }
+        execSelf();
+        log("Failed to restart with the jitCompileThread=0 option.");
+        Posix.exitNow(1);
+    }
+}

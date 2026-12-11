@@ -1,0 +1,80 @@
+// The app that restarter_test.alusus restarts. What it does on each load depends on the scenario that the test writes
+// to `.scenario` before the load. Once running, it takes a "port", and answers the test's messages over its channel to
+// the front process.
+
+import "Srl/Console";
+import "Srl/String";
+import "Srl/Fs";
+import "Srl/System";
+import "Apm";
+Apm.importPackage("Alusus/Posix@0.1");
+Apm.importPackage("Alusus/Restarter@0.1");
+use Srl;
+
+module TestApp {
+    def times: String;
+
+    // Records the time an event happened, for the test to measure how long the app was offline.
+    func record(event: CharsPtr) {
+        var line: String = String.format("%s %i\n", event, Restarter.getTime());
+        var file: ptr[Fs.File] = Fs.openFile(times.buf, "a");
+        Fs.print(file, "%s", line.buf);
+        Fs.closeFile(file);
+    }
+
+    func onTerm(sig: Int) {
+        record("closed");
+        Posix.exitNow(0);
+    }
+
+    // Takes the test's "port": an abstract Unix socket, which only one process can bind at a time.
+    func listen(): Bool {
+        var fd: Int = Posix.socket(Posix.AF_UNIX, Posix.SOCK_STREAM, 0);
+        def address: Posix.UnixSocketAddress;
+        address.family = Posix.AF_UNIX;
+        address.path(0) = 0;
+        var name: CharsPtr = "alusus-restarter-test";
+        String.copy(address.path(1)~ptr, name~cast[ptr[Char]]);
+        var size: Word[32] = (2 + 1 + String.getLength(name))~cast[Word[32]];
+        if Posix.bind(fd, address~ptr, size) != 0 return false;
+        Posix.listen(fd, 1);
+        return true;
+    }
+
+    func run {
+        var dir: String = Spp.astMgr.getSourceDirectoryForElement(TestApp~ast);
+        times = dir + ".times";
+        var scenario: String = Fs.readFile((dir + ".scenario").buf);
+        if scenario == "crash-before" Posix.kill(Posix.getpid(), Posix.SIGKILL);
+        if scenario == "hang" while true System.sleep(100000);
+        // Ends the program normally, without calling `ready()`, like a script.
+        if scenario == "exit-before" return;
+        if scenario == "stop-on-failure" Posix.kill(Posix.getpid(), Posix.SIGKILL);
+        if scenario == "restart-during-load" {
+            // Ask for a restart while loading, then take long enough for it to happen before `ready()`.
+            Fs.createFile((dir + ".scenario").buf, "ok", 2);
+            Restarter.requestRestart();
+            System.sleep(3000000);
+        }
+        if scenario == "ignore-term" {
+            Posix.signal(Posix.SIGTERM, Posix.SIG_IGN);
+        } else {
+            Posix.signal(Posix.SIGTERM, onTerm~ptr~cast[ArchWord]);
+        }
+
+        Restarter.ready();
+
+        if scenario == "crash-after" Posix.exitNow(3);
+        if !listen() {
+            Console.print("The port is in use.\n");
+            Posix.exitNow(1);
+        }
+        record("listening");
+        def channel: ref[Restarter.Channel](Restarter.getChannel());
+        def message: String;
+        while channel.receive(message) channel.send(scenario + ": " + message);
+        Posix.exitNow(0);
+    }
+}
+
+TestApp.run();

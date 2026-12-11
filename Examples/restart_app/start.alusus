@@ -1,0 +1,16 @@
+// Runs app.alusus, and restarts it when a source file in this folder changes. Stop it with Ctrl+C.
+//
+// `Restarter.start` returns in a new process for each load, which continues from there and imports the app. A change
+// to this file runs it again from the start.
+
+import "Apm";
+Apm.importPackage("Alusus/Restarter@0.1");
+
+func start {
+    def options: Restarter.Options;
+    options.projectDir = ".";
+    Restarter.start(options);
+}
+
+start();
+import "app.alusus";

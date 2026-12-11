@@ -1,0 +1,199 @@
+// Tests Restarter with the app in test_app-ignore.alusus. Each step writes the app's scenario, restarts, waits for
+// things to settle, then sends "ping" to the running app, if any, which answers with its scenario, and prints what
+// happened. Run it from the library's root folder, where apm finds the packages in `.apm`.
+
+import "Srl/Console";
+import "Srl/String";
+import "Srl/Array";
+import "Srl/Fs";
+import "closure";
+import "Apm";
+Apm.importPackage("Alusus/Posix@0.1");
+Apm.importPackage("Alusus/Restarter@0.1");
+use Srl;
+
+module RestarterTest {
+    def dir: String;
+    def events: Array[String];
+    def step: Int;
+    def stepStart: Int[64];
+    def settledSince: Int[64];
+    def pinged: Bool;
+    def scenarios: Array[String];
+
+    func setScenario(scenario: CharsPtr) {
+        Fs.createFile((dir + ".scenario").buf, scenario, String.getLength(scenario));
+    }
+
+    func describeFailure(reason: Int): CharsPtr {
+        if reason == Restarter.LoadFailure.CRASHED return "CRASHED";
+        if reason == Restarter.LoadFailure.TIMEOUT return "TIMEOUT";
+        return "APP_CRASHED";
+    }
+
+    func describeExit(reason: Int): CharsPtr {
+        if reason == Restarter.ExitReason.STOPPED return "STOPPED";
+        return "EXITED";
+    }
+
+    // Whether there's no load, and the app, if any, isn't stopping.
+    func isSettled(): Bool {
+        if Restarter.isLoading() return false;
+        var app: SrdRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
+        return app.isNull() || !app.stopping;
+    }
+
+    // Returns the time (in ms) between the old app closing its port and the new one listening, or -1.
+    func getOfflineTime(): Int {
+        var text: String = Fs.readFile((dir + ".times").buf);
+        var lines: Array[String] = text.split("\n");
+        var closed: Int[64] = -1;
+        var listening: Int[64] = -1;
+        def i: ArchInt;
+        for i = 0, i < lines.getLength(), ++i {
+            if lines(i).find("closed ") == 0 closed = String.parseInt(lines(i).buf~cnt(7)~ptr~cast[CharsPtr]);
+            if lines(i).find("listening ") == 0 listening = String.parseInt(lines(i).buf~cnt(10)~ptr~cast[CharsPtr]);
+        }
+        if closed == -1 || listening == -1 return -1;
+        return (listening - closed)~cast[Int];
+    }
+
+    // Sorts the events, since the order of events from different processes isn't fixed.
+    func sortEvents() {
+        def i: ArchInt;
+        def j: ArchInt;
+        for i = 1, i < events.getLength(), ++i {
+            for j = i, j > 0 && String.compare(events(j - 1).buf, events(j).buf) > 0, --j {
+                var swapped: String = events(j);
+                events(j) = events(j - 1);
+                events(j - 1) = swapped;
+            }
+        }
+    }
+
+    func finishStep() {
+        Console.print("Step %i (%s):", step, scenarios(step).buf);
+        sortEvents();
+        def i: ArchInt;
+        for i = 0, i < events.getLength(), ++i Console.print(" %s", events(i).buf);
+        Console.print("\n");
+        // The old app closes its port when it gets SIGTERM.
+        if scenarios(step) == "ok" && step > 0 && scenarios(step - 1) == "ok" {
+            var offline: Int = getOfflineTime();
+            var answer: CharsPtr = "no";
+            if offline >= 0 && offline < 1000 answer = "yes";
+            Console.print("  The app was offline for less than a second: %s\n", answer);
+        }
+        events.clear();
+        Fs.remove((dir + ".times").buf);
+        ++step;
+        if step >= scenarios.getLength() {
+            Console.print("Stopping.\n");
+            Restarter.stop();
+            return;
+        }
+        setScenario(scenarios(step).buf);
+        // Every failure keeps the running app, except in the stop-on-failure scenario.
+        Restarter.options.keepAppOnFailure = scenarios(step) != "stop-on-failure";
+        stepStart = Restarter.getTime();
+        settledSince = 0;
+        pinged = false;
+        Restarter.requestRestart();
+        check();
+    }
+
+    // Checks every 100ms whether the step is done.
+    func check() {
+        Restarter.setTimeout(100, closure () { checkStep() });
+    }
+
+    func checkStep() {
+        var now: Int[64] = Restarter.getTime();
+        if now - stepStart > 10000 {
+            events.add(String("(step timed out)"));
+            finishStep();
+            return;
+        }
+        if !isSettled() {
+            settledSince = 0;
+            check();
+            return;
+        }
+        // Wait a bit more, for exits that follow right after.
+        if settledSince == 0 settledSince = now;
+        if now - settledSince < 500 {
+            check();
+            return;
+        }
+        var app: SrdRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
+        if app.isNull() {
+            finishStep();
+            return;
+        }
+        if !pinged {
+            pinged = true;
+            Restarter.send(app.obj, String("ping"));
+        }
+        // The step finishes once the answer arrives.
+        check();
+    }
+
+    func run {
+        dir = Spp.astMgr.getSourceDirectoryForElement(RestarterTest~ast);
+        Fs.remove((dir + ".times").buf);
+        scenarios.add(String("ok"));
+        scenarios.add(String("ok"));
+        scenarios.add(String("crash-before"));
+        scenarios.add(String("hang"));
+        scenarios.add(String("exit-before"));
+        scenarios.add(String("restart-during-load"));
+        scenarios.add(String("ignore-term"));
+        scenarios.add(String("ok"));
+        scenarios.add(String("crash-after"));
+        scenarios.add(String("ok"));
+        scenarios.add(String("stop-on-failure"));
+        scenarios.add(String("ok"));
+        setScenario("ok");
+
+        def options: Restarter.Options;
+        options.projectDir = dir;
+        options.loadTimeout = 3;
+        options.stopTimeout = 1000;
+        options.keepAppOnFailure = true;
+        options.watch = false;
+        options.logName = "test";
+        options.onAppStarted = closure (app: ref[Restarter.ManagedProcess]) {
+            events.add(String("appStarted"));
+        };
+        options.onAppExited = closure (app: ref[Restarter.ManagedProcess], reason: Int) {
+            events.add(String("appExited(") + describeExit(reason) + ")");
+        };
+        options.onLoadFailed = closure (reason: Int) {
+            events.add(String("loadFailed(") + describeFailure(reason) + ")");
+        };
+        options.onData = closure (app: ref[Restarter.ManagedProcess], message: ref[String]) {
+            events.add(String("data(") + message + ")");
+            if pinged finishStep();
+        };
+
+        options.onStopped = closure () {
+            Console.print("Events after stopping:");
+            def i: ArchInt;
+            for i = 0, i < events.getLength(), ++i Console.print(" %s", events(i).buf);
+            var left: Int = 0;
+            if !Restarter.loadApp.isNull() { ++left; }
+            if !Restarter.currentApp.isNull() { ++left; }
+            Console.print("\nProcesses left: %i\n", left);
+            Fs.remove((dir + ".scenario").buf);
+        };
+
+        step = 0;
+        stepStart = Restarter.getTime();
+        check();
+        // Returns only in the workers, which go on to import the app.
+        Restarter.start(options);
+    }
+}
+
+RestarterTest.run();
+import "test_app-ignore.alusus";

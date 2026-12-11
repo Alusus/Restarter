@@ -1,0 +1,25 @@
+// A small app that restarts whenever a file in this folder changes, when started through start.alusus. It can still
+// be run on its own with `alusus app.alusus`, where `Restarter.ready()` does nothing.
+
+import "Srl/Console";
+import "Srl/System";
+import "Apm";
+Apm.importPackage("Alusus/Restarter@0.1");
+use Srl;
+
+module App {
+    func run {
+        Console.print("Loading the app.\n");
+        // Everything above this point is loaded before the previous app is stopped. Ports, locks, threads and
+        // timers go below it.
+        Restarter.ready();
+        Console.print("The app is running. Edit app.alusus to restart it.\n");
+        def i: Int;
+        for i = 1, true, ++i {
+            System.sleep(2000000);
+            Console.print("Working (%d)\n", i);
+        }
+    }
+}
+
+App.run();

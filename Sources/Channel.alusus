@@ -1,0 +1,181 @@
+/**
+ * @file Sources/Channel.alusus
+ * The channel between the front process and an app or a registered process: a pair of pipes, or a socket, carrying
+ * framed messages.
+ * Each message has a header block, like HTTP and LSP, followed by its body:
+ *
+ *     Content-Length: <body length>
+ *     Kind: control | data
+ *     Command: <command>          (control messages only)
+ *
+ * Data messages are passed to the client as they are. Control messages are Restarter's own.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+@merge module Restarter {
+    def HEADER_SEPARATOR: "\r\n\r\n";
+
+    def MessageKind: {
+        def CONTROL: 0;
+        def DATA: 1;
+    };
+
+    // Control commands.
+    def Command: {
+        // Worker to front: the load called `ready()`, and waits for `continue`. The body lists the library files the
+        // load imported, one per line.
+        def APP_READY: "appReady";
+        // Front to app: the previous app has stopped, and `ready()` can return.
+        def CONTINUE: "continue";
+    };
+
+    class Message {
+        def kind: Int;
+        def command: String;
+        def body: String;
+    }
+
+    class Channel {
+        // The descriptor this process reads from and the one it writes to.
+        def inFd: Int;
+        def outFd: Int;
+        def buffer: String;
+
+        handler this~init() {
+            this.inFd = -1;
+            this.outFd = -1;
+        }
+
+        handler this.init(inFd: Int, outFd: Int) {
+            this.inFd = inFd;
+            this.outFd = outFd;
+            this.buffer = "";
+        }
+
+        handler this.isOpen(): Bool {
+            return this.inFd != -1;
+        }
+
+        handler this.close() {
+            if this.inFd != -1 Posix.close(this.inFd);
+            if this.outFd != -1 Posix.close(this.outFd);
+            this.inFd = -1;
+            this.outFd = -1;
+        }
+
+        //======================================================================
+        // Writing
+
+        handler this.write(kind: Int, command: CharsPtr, body: ref[String]): Bool {
+            if this.outFd == -1 return false;
+            var header: String = "Content-Length: ";
+            header += body.getLength()~cast[Int[64]];
+            if kind == MessageKind.CONTROL {
+                header += "\r\nKind: control\r\nCommand: ";
+                header += command;
+            } else {
+                header += "\r\nKind: data";
+            }
+            header += HEADER_SEPARATOR;
+            if !Posix.writeAll(this.outFd, header.buf, header.getLength()) return false;
+            return Posix.writeAll(this.outFd, body.buf, body.getLength());
+        }
+
+        handler this.sendControl(command: CharsPtr, body: ref[String]): Bool {
+            return this.write(MessageKind.CONTROL, command, body);
+        }
+
+        handler this.sendControl(command: CharsPtr): Bool {
+            var body: String;
+            return this.write(MessageKind.CONTROL, command, body);
+        }
+
+        // Sends a data message. Returns false if the other end is closed.
+        handler this.send(message: ref[String]): Bool {
+            return this.write(MessageKind.DATA, "", message);
+        }
+
+        //======================================================================
+        // Reading
+
+        // Reads the bytes currently available, blocking until at least one byte arrives. Returns false once the other
+        // end is closed.
+        handler this.fill(): Bool {
+            if this.inFd == -1 return false;
+            def chunk: array[Char, 65536];
+            var count: ArchInt = Posix.read(this.inFd, chunk~ptr, 65535);
+            if count <= 0 return false;
+            this.buffer.append(chunk~ptr, count);
+            return true;
+        }
+
+        // Extracts the next complete message, if one is already buffered.
+        handler this.next(message: ref[Message]): Bool {
+            var headerEnd: ArchInt = this.buffer.find(HEADER_SEPARATOR);
+            if headerEnd == -1 return false;
+            var bodyStart: ArchInt = headerEnd + String.getLength(HEADER_SEPARATOR);
+            var lines: Array[String] = this.buffer.slice(0, headerEnd).split("\r\n");
+            var length: ArchInt = -1;
+            message.kind = MessageKind.DATA;
+            message.command = "";
+            def i: ArchInt;
+            for i = 0, i < lines.getLength(), ++i {
+                def line: ref[String](lines(i));
+                if startsWith(line, "Content-Length: ") {
+                    length = String.parseInt(line.buf~cnt(16)~ptr~cast[CharsPtr]);
+                } else if line == "Kind: control" {
+                    message.kind = MessageKind.CONTROL;
+                } else if startsWith(line, "Command: ") {
+                    message.command = line.slice(9, line.getLength() - 9);
+                }
+            }
+            var bufferLength: ArchInt = this.buffer.getLength();
+            if length < 0 {
+                // Not a valid header. Drop it.
+                this.buffer = this.buffer.slice(bodyStart, bufferLength - bodyStart);
+                return false;
+            }
+            if bufferLength < bodyStart + length return false;
+            message.body = this.buffer.slice(bodyStart, length);
+            this.buffer = this.buffer.slice(bodyStart + length, bufferLength - bodyStart - length);
+            return true;
+        }
+
+        // Blocks until the next message arrives. Returns false once the other end is closed.
+        handler this.read(message: ref[Message]): Bool {
+            while !this.next(message) {
+                if !this.fill() return false;
+            }
+            return true;
+        }
+
+        // Used by the app to wait for the next data message. Returns false once the front process is gone.
+        handler this.receive(message: ref[String]): Bool {
+            def received: Message;
+            while this.read(received) {
+                if received.kind == MessageKind.DATA {
+                    message = received.body;
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+}

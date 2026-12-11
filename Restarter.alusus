@@ -1,0 +1,136 @@
+/**
+ * @file Restarter.alusus
+ * Restarts a program from scratch when its files change. The program calls `start`, which turns the process into the
+ * front process: it keeps running across restarts, and for each load forks a worker in which `start` returns, so the
+ * program continues from there, e.g. to import the app. The worker becomes the app at `ready()`, and replaces the
+ * previous app. The front process and the app can exchange opaque messages over a channel.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+import "Srl/Console";
+import "Srl/String";
+import "Srl/Array";
+import "Srl/Fs";
+import "Srl/refs";
+import "closure";
+import "compiler";
+import "Apm";
+Apm.importPackage("Alusus/Posix@0.1");
+
+module Restarter {
+    use Srl;
+
+    // Why a load failed, as given to `onLoadFailed`.
+    def LoadFailure: {
+        // The worker crashed or exited before `ready()`, even with exit code 0.
+        def CRASHED: 0;
+        // The load took longer than `loadTimeout`.
+        def TIMEOUT: 1;
+        // The new app exited with an error after it was given control.
+        def APP_CRASHED: 2;
+    };
+
+    // Why an app exited, as given to `onAppExited`.
+    def ExitReason: {
+        // It exited on its own, or crashed.
+        def EXITED: 0;
+        // It was stopped: replaced by a newer app, stopped with `stopApp`, or because the front process is stopping.
+        def STOPPED: 1;
+    };
+
+    class Options {
+        // The project's folder. The files under it are project files, except those under `libraryExtraDirs` and the
+        // project's `.apm` folder. Other imported files are library files, which are preloaded.
+        var projectDir: String;
+        // Folders under the project that hold library code, such as vendored libraries, either absolute or relative to
+        // `projectDir`. Their files are treated like files outside the project: they're preloaded and aren't watched.
+        // This doesn't change where imports are looked for.
+        var libraryExtraDirs: Array[String];
+        // Whether library files are imported into the front process after a load, so later loads start with them.
+        var preload: Bool = true;
+        // Whether a load starts as soon as `start` is called. Otherwise, the first load waits for `requestRestart`.
+        var loadOnStart: Bool = true;
+        // Seconds a load may take before it's considered hung.
+        var loadTimeout: Int = 120;
+        // Milliseconds an app is given to exit after it's asked to stop, before it's killed.
+        var stopTimeout: Int = 5000;
+        // Whether the running app keeps running when a load fails. Otherwise, it's stopped, so a broken change shows
+        // as an app that's down rather than one that still runs the previous version.
+        var keepAppOnFailure: Bool = false;
+
+        // Watching. Changes to files under the project's folder (except library, ignored and hidden folders) and
+        // under `watchExtraDirs` trigger a restart. Only files with the extensions in `watchExtensions` count, or all
+        // files if it's empty. Changes within `debounce` milliseconds of each other make a single restart.
+        var watch: Bool = true;
+        var watchIgnoredDirs: Array[String];
+        var watchExtraDirs: Array[String];
+        var watchExtensions: Array[String]({ ".alusus", ".أسس" });
+        var debounce: Int = 200;
+        // Whether the front process runs the program again from the start when a launcher file changes: a project file
+        // that was imported when `start` was called, such as the file that calls it. Workers continue from the front
+        // process's copy of those files, so they wouldn't see the change. Otherwise, such changes are logged and
+        // ignored.
+        var reexecOnLauncherChange: Bool = true;
+
+        // The name logs are prefixed with.
+        var logName: String = "restarter";
+
+        // The callbacks are called in the front process.
+        // Once it has stopped every app, just before it exits.
+        var onStopped: closure ();
+        // When a load starts.
+        var onLoadStarted: closure ();
+        // When a load fails, or when the app crashes after it's given control.
+        var onLoadFailed: closure (reason: Int);
+        // When a new app is given control, once the previous app has stopped.
+        var onAppStarted: closure (app: ref[ManagedProcess]);
+        // When an app exits.
+        var onAppExited: closure (app: ref[ManagedProcess], reason: Int);
+        // For each data message an app sends.
+        var onData: closure (app: ref[ManagedProcess], message: ref[String]);
+
+        handler this~init() {}
+        Spp.astMgr.insertCopyHandlers[];
+    }
+
+    // The front process's record of a worker, which becomes an app at `ready()`.
+    class ManagedProcess {
+        var pid: Int = 0;
+        var channel: Channel;
+        // Whether it was asked to stop, and is killed if it doesn't by `deadline` (in milliseconds).
+        var stopping: Bool = false;
+        var deadline: Int[64] = 0;
+        var killed: Bool = false;
+        // Whether the app sent `appReady`.
+        var appReady: Bool = false;
+    }
+
+    var options: Options;
+
+    // The folders under the project that hold libraries, with absolute paths, including the project's `.apm` folder.
+    var libraryDirs: Array[String];
+}
+
+import "Sources/utils";
+import "Sources/Channel";
+import "Sources/launcher";
+import "Sources/watcher";
+import "Sources/worker";
+import "Sources/front";

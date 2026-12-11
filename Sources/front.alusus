@@ -1,0 +1,602 @@
+/**
+ * @file Sources/front.alusus
+ * The front process: starts a worker for each load, swaps in the app of a load once it's ready, and runs the event
+ * loop that the client's own file descriptors are registered into.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+import "Srl/Memory";
+
+@merge module Restarter {
+    def MAX_POLL_FDS: 256;
+
+    class ExternalFd {
+        var fd: Int;
+        var callback: closure (fd: Int);
+
+        handler this~init() {}
+        handler this~init(other: ref[ExternalFd]) this = other;
+        handler this = ref[ExternalFd] {
+            this.fd = value.fd;
+            this.callback = value.callback;
+        }
+    }
+
+    class Timer {
+        var time: Int[64];
+        var callback: closure ();
+
+        handler this~init() {}
+        handler this~init(other: ref[Timer]) this = other;
+        handler this = ref[Timer] {
+            this.time = value.time;
+            this.callback = value.callback;
+        }
+    }
+
+    var started: Bool;
+    var frontPid: Int;
+    var stopRequested: Bool;
+    // The worker of the current load, until it becomes the app.
+    var loadApp: SrdRef[ManagedProcess];
+    var loadStartTime: Int[64];
+    var loadLibraries: Array[String];
+    // The running app, until it ends, including while it's stopping. A new app waits for it to end.
+    var currentApp: SrdRef[ManagedProcess];
+    // When to start the next load, or 0 if none is scheduled.
+    var restartTime: Int[64];
+    // Whether the program should run again from the start at `restartTime`, instead of starting a load.
+    var reexecRequested: Bool;
+    var externalFds: Array[ExternalFd];
+    var forkClosedFds: Array[Int];
+    var signalFds: array[Int, 2];
+    var timers: Array[Timer];
+
+    //==========================================================================
+    // Public API
+
+    // Registers a file descriptor into the event loop. The callback is called when it's readable or closed. The
+    // descriptor is closed in workers.
+    func addFd(fd: Int, callback: closure (fd: Int)) {
+        var entry: ExternalFd;
+        entry.fd = fd;
+        entry.callback = callback;
+        externalFds.add(entry);
+    }
+
+    func removeFd(fd: Int) {
+        for i: ArchInt = 0, i < externalFds.getLength(), ++i {
+            if externalFds(i).fd == fd {
+                externalFds.remove(i);
+                return;
+            }
+        }
+    }
+
+    // Makes workers close a descriptor of the front process that isn't registered with `addFd`.
+    func closeInWorkers(fd: Int) {
+        forkClosedFds.add(fd);
+    }
+
+    // Sends a data message to an app, which it reads with `getChannel().receive`. Returns false if the app isn't
+    // running, i.e. it hasn't returned from `ready()` yet, or it's stopping or gone.
+    func send(app: ref[ManagedProcess], message: ref[String]): Bool {
+        if app~ptr != currentApp.obj~ptr or app.stopping return false;
+        return app.channel.send(message);
+    }
+
+    // The app that's running, or a null reference.
+    func getCurrentApp(): SrdRef[ManagedProcess] {
+        return currentApp;
+    }
+
+    // Whether a load is in progress or scheduled.
+    func isLoading(): Bool {
+        return restartTime != 0 or !loadApp.isNull();
+    }
+
+    // Whether the front process is stopping.
+    func isStopping(): Bool {
+        return stopRequested;
+    }
+
+    // Asks an app to stop with `SIGTERM`, and kills it if it doesn't exit within `stopTimeout`.
+    func stopApp(app: ref[ManagedProcess]) {
+        if app.stopping or !isTracked(app) return;
+        log(String.format("Stopping app %i", app.pid).buf);
+        Posix.kill(app.pid, Posix.SIGTERM);
+        app.stopping = true;
+        app.deadline = getTime() + options.stopTimeout;
+    }
+
+    // Schedules a restart, after the debounce delay. Requests within the delay make a single restart. In a worker or
+    // an app, the request is sent to the front process with `SIGHUP`.
+    func requestRestart() {
+        if inWorker {
+            Posix.kill(frontPid, Posix.SIGHUP);
+            return;
+        }
+        restartTime = getTime() + options.debounce;
+        if restartTime == 0 restartTime = 1;
+    }
+
+    // Schedules running the program again from the start, after the debounce delay, which stops every process first.
+    func requestReexec() {
+        reexecRequested = true;
+        restartTime = getTime() + options.debounce;
+        if restartTime == 0 restartTime = 1;
+    }
+
+    // Calls a callback from the event loop after the given number of milliseconds.
+    func setTimeout(delay: Int, callback: closure ()) {
+        var timer: Timer;
+        timer.time = getTime() + delay;
+        timer.callback = callback;
+        timers.add(timer);
+    }
+
+    // Makes `start` stop the processes and return.
+    func stop() {
+        stopRequested = true;
+    }
+
+    //==========================================================================
+    // Startup
+
+    func onSignal(sig: Int) {
+        var byte: Char = sig~cast[Char];
+        Posix.write(signalFds(1), byte~ptr, 1);
+    }
+
+    func handleSignals() {
+        var buf: array[Char, 64];
+        var count: ArchInt = Posix.read(signalFds(0), buf~ptr, 64);
+        for i: ArchInt = 0, i < count, ++i {
+            if buf(i)~cast[Int] == Posix.SIGHUP {
+                log("Restart requested with SIGHUP.");
+                requestRestart();
+            } else {
+                stopRequested = true;
+            }
+        }
+    }
+
+    // Turns this process into the front process, which runs until it's stopped with `stop`, `SIGTERM` or `SIGINT`,
+    // then calls `onStopped` and exits. Returns only in a worker, for each load, so the program continues loading from
+    // there. If the program wasn't started with `--opt jitCompileThread=0`, it's restarted with it first, which runs
+    // the statements before this call again.
+    //
+    // Call it as a statement, or from a function called as a statement, not from the initializer of a root variable,
+    // since the worker continues running the statements after it.
+    func start(opts: ref[Options]) {
+        if !isLinux() {
+            log("Restarter requires Linux.");
+            Posix.exitNow(1);
+        }
+        ensureForkableJit();
+        options = opts;
+        setProjectDir(opts.projectDir);
+        recordLauncher();
+        started = true;
+        frontPid = Posix.getpid();
+        stopRequested = false;
+        restartTime = 0;
+        reexecRequested = false;
+
+        // Writing to a process that's gone should fail with an error instead of killing the front process.
+        Posix.signal(Posix.SIGPIPE, Posix.SIG_IGN);
+        Posix.pipe(signalFds~ptr);
+        Posix.setCloseOnExec(signalFds(0));
+        Posix.setCloseOnExec(signalFds(1));
+        Posix.signal(Posix.SIGHUP, onSignal~ptr~cast[ArchWord]);
+        Posix.signal(Posix.SIGTERM, onSignal~ptr~cast[ArchWord]);
+        Posix.signal(Posix.SIGINT, onSignal~ptr~cast[ArchWord]);
+
+        startWatcher();
+        if options.loadOnStart startLoad();
+        if inWorker return;
+        runLoop();
+        if inWorker return;
+        if reexecRequested {
+            log("A launcher file changed. Running the program again.");
+            shutdown();
+            execSelf();
+            log("Failed to run the program again.");
+            Posix.exitNow(1);
+        }
+        shutdown();
+        if !options.onStopped.isNull() options.onStopped();
+        Posix.flush(0);
+        Posix.exitNow(0);
+    }
+
+    //==========================================================================
+    // Loads
+
+    // Opens a pipe, and adds its read end then its write end to `fds`.
+    func makePipe(fds: ref[Array[Int]]) {
+        var pair: array[Int, 2];
+        Posix.pipe(pair~ptr);
+        Posix.setCloseOnExec(pair(0));
+        Posix.setCloseOnExec(pair(1));
+        fds.add(pair(0));
+        fds.add(pair(1));
+    }
+
+    // Makes the current process get killed when its parent dies, so workers don't outlive the front process.
+    func dieWithParent() {
+        Posix.prctl(Posix.PR_SET_PDEATHSIG, Posix.SIGKILL);
+    }
+
+    // Closes the front process's descriptors in a new worker, so the worker only talks through its own channel.
+    func closeFrontFds() {
+        def i: ArchInt;
+        if !currentApp.isNull() currentApp.channel.close();
+        for i = 0, i < externalFds.getLength(), ++i Posix.close(externalFds(i).fd);
+        for i = 0, i < forkClosedFds.getLength(), ++i Posix.close(forkClosedFds(i));
+        Posix.close(signalFds(0));
+        Posix.close(signalFds(1));
+        if watcherFd != -1 Posix.close(watcherFd);
+        watcherFd = -1;
+        Posix.signal(Posix.SIGHUP, Posix.SIG_DFL);
+        Posix.signal(Posix.SIGTERM, Posix.SIG_DFL);
+        Posix.signal(Posix.SIGINT, Posix.SIG_DFL);
+    }
+
+    // Starts a load. In the new worker, it returns with `inWorker` set, and the callers return until `start` does.
+    func startLoad() {
+        restartTime = 0;
+        cancelLoad();
+        // The pipe to the worker, then the pipe from it, each as its read end then its write end.
+        var fds: Array[Int];
+        makePipe(fds);
+        makePipe(fds);
+        Posix.flush(0);
+        var pid: Int = Posix.fork();
+        if pid == 0 {
+            closeFrontFds();
+            currentApp.release();
+            timers.clear();
+            stopWatcher();
+            Posix.close(fds(1));
+            Posix.close(fds(2));
+            appChannel.init(fds(0), fds(3));
+            reopenSourceFiles();
+            dieWithParent();
+            inWorker = true;
+            readyCalled = false;
+            started = false;
+            return;
+        }
+        Posix.close(fds(0));
+        Posix.close(fds(3));
+        if pid < 0 {
+            log("Failed to fork a worker.");
+            Posix.close(fds(1));
+            Posix.close(fds(2));
+            if !options.onLoadFailed.isNull() options.onLoadFailed(LoadFailure.CRASHED);
+            return;
+        }
+        loadApp = SrdRef[ManagedProcess].construct();
+        loadApp.pid = pid;
+        loadApp.channel.init(fds(2), fds(1));
+        loadStartTime = getTime();
+        loadLibraries.clear();
+        log(String.format("Started worker %i", pid).buf);
+        if !options.onLoadStarted.isNull() options.onLoadStarted();
+    }
+
+    // Whether a process is the worker of the current load or the current app. Otherwise it ended, or was discarded.
+    func isTracked(process: ref[ManagedProcess]): Bool {
+        return process~ptr == loadApp.obj~ptr or process~ptr == currentApp.obj~ptr;
+    }
+
+    // Kills the worker of the current load and forgets it, without reporting anything. It's reaped later.
+    func cancelLoad() {
+        if loadApp.isNull() return;
+        Posix.kill(loadApp.pid, Posix.SIGKILL);
+        loadApp.channel.close();
+        loadApp.release();
+    }
+
+    func describeFailure(reason: Int): CharsPtr {
+        if reason == LoadFailure.TIMEOUT return "The load timed out.";
+        if reason == LoadFailure.APP_CRASHED return "The app exited with an error.";
+        return "The load crashed or exited before it was ready.";
+    }
+
+    // Discards the current load, and stops the running app unless `keepAppOnFailure` is set.
+    func failLoad(reason: Int) {
+        cancelLoad();
+        log(describeFailure(reason));
+        if !options.keepAppOnFailure && !currentApp.isNull() stopApp(currentApp.obj);
+        if !options.onLoadFailed.isNull() options.onLoadFailed(reason);
+    }
+
+    // Imports the libraries the load used into this process, so future workers start with them already loaded.
+    // Imports only ever add to the compiler's state, so a library that the program no longer uses stays loaded until
+    // the front process restarts.
+    func preloadLibraries() {
+        if !options.preload or loadLibraries.getLength() == 0 return;
+        var imported: Array[String] = Core.getImportedFiles();
+        for i: ArchInt = 0, i < loadLibraries.getLength(), ++i {
+            var path: ref[String](loadLibraries(i));
+            if imported.findPos(path) != -1 or !Fs.exists(path.buf) continue;
+            log(String.format("Preloading %s", path.buf).buf);
+            Core.importFile(path.buf);
+            imported = Core.getImportedFiles();
+        }
+        loadLibraries.clear();
+    }
+
+    // Lets the app of the current load continue once the previous app is gone.
+    func advanceLoad() {
+        if loadApp.isNull() or !loadApp.appReady or !currentApp.isNull() return;
+        if !loadApp.channel.sendControl(Command.CONTINUE) {
+            // The new app is gone. Its exit is handled when it's reaped.
+            return;
+        }
+        currentApp = loadApp;
+        loadApp.release();
+        log(String.format("App %i is running", currentApp.pid).buf);
+        preloadLibraries();
+        if !options.onAppStarted.isNull() options.onAppStarted(currentApp.obj);
+    }
+
+    func onAppReady(app: SrdRef[ManagedProcess], libraries: ref[String]) {
+        if loadApp.obj~ptr != app.obj~ptr return;
+        app.appReady = true;
+        loadLibraries.clear();
+        if libraries.getLength() > 0 loadLibraries = libraries.split("\n");
+        if !currentApp.isNull() stopApp(currentApp.obj);
+        advanceLoad();
+    }
+
+    func handleControl(process: SrdRef[ManagedProcess], message: ref[Message]) {
+        if message.command == Command.APP_READY onAppReady(process, message.body);
+    }
+
+    //==========================================================================
+    // Ended Processes
+
+    func describeStatus(status: Int): String {
+        if Posix.wasSignaled(status) return String.format("killed by signal %i", Posix.getTermSignal(status));
+        return String.format("exited with code %i", Posix.getExitCode(status));
+    }
+
+    // Handles the end of a worker or an app, found by reaping it. `status` is -1 when it's unknown.
+    func onProcessEnded(process: SrdRef[ManagedProcess], status: Int) {
+        if !isTracked(process.obj) return;
+        process.channel.close();
+
+        var statusText: String = "exited";
+        if status != -1 statusText = describeStatus(status);
+        if process.obj~ptr == loadApp.obj~ptr {
+            // Any end before `ready()` is a failure, even with exit code 0.
+            loadApp.release();
+            log(String.format("Worker %i %s before calling ready()", process.pid, statusText.buf).buf);
+            failLoad(LoadFailure.CRASHED);
+            return;
+        }
+        currentApp.release();
+        log(String.format("App %i %s", process.pid, statusText.buf).buf);
+        var reason: Int = ExitReason.STOPPED;
+        if !process.stopping and !stopRequested reason = ExitReason.EXITED;
+        var crashed: Bool = reason == ExitReason.EXITED
+            && (status == -1 or Posix.wasSignaled(status) or Posix.getExitCode(status) != 0);
+        if !options.onAppExited.isNull() options.onAppExited(process.obj, reason);
+        if crashed && !options.onLoadFailed.isNull() options.onLoadFailed(LoadFailure.APP_CRASHED);
+        // The next app may be waiting for this one to stop.
+        advanceLoad();
+    }
+
+    func findProcess(pid: Int): SrdRef[ManagedProcess] {
+        if !loadApp.isNull() && loadApp.pid == pid return loadApp;
+        if !currentApp.isNull() && currentApp.pid == pid return currentApp;
+        return SrdRef[ManagedProcess]();
+    }
+
+    // Reaps the workers and apps that ended. Other children, e.g. processes that an app started and that were adopted
+    // after it ended, are reaped too, and ignored.
+    func reapChildren() {
+        def status: Int;
+        while true {
+            var pid: Int = Posix.waitpid(-1, status~ptr, Posix.WNOHANG);
+            if pid <= 0 break;
+            var process: SrdRef[ManagedProcess] = findProcess(pid);
+            if process.isNull() continue;
+            onProcessEnded(process, status);
+        }
+    }
+
+    func handleProcessInput(process: SrdRef[ManagedProcess]) {
+        if !process.channel.fill() {
+            // Its end is handled when it's reaped, with its exit status.
+            process.channel.close();
+            return;
+        }
+        def message: Message;
+        while isTracked(process.obj) and process.channel.next(message) {
+            if message.kind == MessageKind.CONTROL {
+                handleControl(process, message);
+            } else if !options.onData.isNull() {
+                options.onData(process.obj, message.body);
+            }
+        }
+    }
+
+    //==========================================================================
+    // Event Loop
+
+    // Kills a stopping process that missed its deadline. If it still hasn't ended by the next deadline, e.g. because
+    // it's stuck in the kernel, it's considered ended, so it doesn't hold up the next app or the shutdown.
+    func checkDeadline(process: SrdRef[ManagedProcess], now: Int[64]) {
+        if process.isNull() || !process.stopping || now < process.deadline return;
+        if !process.killed {
+            log(String.format("Killing process %i, which didn't stop in time", process.pid).buf);
+            Posix.kill(process.pid, Posix.SIGKILL);
+            process.killed = true;
+            process.deadline = now + options.stopTimeout;
+        } else {
+            log(String.format("Process %i didn't end after it was killed", process.pid).buf);
+            onProcessEnded(process, -1);
+        }
+    }
+
+    // Kills stopping processes that missed their deadline, and handles load timeouts, scheduled restarts and timers.
+    func checkTimers() {
+        var now: Int[64] = getTime();
+        if !loadApp.isNull() {
+            if now - loadStartTime > options.loadTimeout~cast[Int[64]] * 1000 failLoad(LoadFailure.TIMEOUT);
+        }
+        checkDeadline(loadApp, now);
+        checkDeadline(currentApp, now);
+        if restartTime != 0 and now >= restartTime and !stopRequested {
+            if reexecRequested {
+                stopRequested = true;
+                return;
+            }
+            startLoad();
+            if inWorker return;
+        }
+        def i: ArchInt;
+        if !stopRequested and timers.getLength() > 0 {
+            // Copied, since callbacks can add timers.
+            var due: Array[Timer];
+            for i = timers.getLength() - 1, i >= 0, --i {
+                if timers(i).time <= now {
+                    due.add(timers(i));
+                    timers.remove(i);
+                }
+            }
+            for i = due.getLength() - 1, i >= 0, --i due(i).callback();
+        }
+    }
+
+    // The time to wait for events before the timers need checking.
+    func getPollTimeout(): Int {
+        var timeout: Int[64] = 1000;
+        var now: Int[64] = getTime();
+        if restartTime != 0 && restartTime - now < timeout timeout = restartTime - now;
+        for i: ArchInt = 0, i < timers.getLength(), ++i {
+            if timers(i).time - now < timeout timeout = timers(i).time - now;
+        }
+        if !loadApp.isNull() && loadApp.stopping && loadApp.deadline - now < timeout timeout = loadApp.deadline - now;
+        if !currentApp.isNull() && currentApp.stopping && currentApp.deadline - now < timeout {
+            timeout = currentApp.deadline - now;
+        }
+        if timeout < 0 timeout = 0;
+        return timeout~cast[Int];
+    }
+
+    // Waits for events, then handles them. External descriptors are only included when `external` is true.
+    func pollOnce(timeout: Int, external: Bool) {
+        var fds: array[Posix.PollFd, MAX_POLL_FDS];
+        // What each entry is: -1 for signals, -2 for the watcher, -3 for the worker of the load, -4 for the current
+        // app, or the index of an external descriptor.
+        var kinds: array[Int, MAX_POLL_FDS];
+        // Copied, since handlers can change them.
+        var polledLoad: SrdRef[ManagedProcess] = loadApp;
+        var polledApp: SrdRef[ManagedProcess] = currentApp;
+        var count: Int = 0;
+
+        fds(count).fd = signalFds(0);
+        kinds(count) = -1;
+        ++count;
+        if watcherFd != -1 {
+            fds(count).fd = watcherFd;
+            kinds(count) = -2;
+            ++count;
+        }
+        def i: ArchInt;
+        if external {
+            for i = 0, i < externalFds.getLength() && count < MAX_POLL_FDS, ++i {
+                fds(count).fd = externalFds(i).fd;
+                kinds(count) = i~cast[Int];
+                ++count;
+            }
+        }
+        if !polledLoad.isNull() && polledLoad.channel.isOpen() && count < MAX_POLL_FDS {
+            fds(count).fd = polledLoad.channel.inFd;
+            kinds(count) = -3;
+            ++count;
+        }
+        if !polledApp.isNull() && polledApp.channel.isOpen() && count < MAX_POLL_FDS {
+            fds(count).fd = polledApp.channel.inFd;
+            kinds(count) = -4;
+            ++count;
+        }
+        for i = 0, i < count, ++i {
+            fds(i).events = Posix.POLLIN;
+            fds(i).revents = 0;
+        }
+        // Copied, since callbacks can change the list.
+        var externalList: Array[ExternalFd] = externalFds;
+
+        if Posix.poll(fds~ptr, count~cast[ArchWord], timeout) > 0 {
+            for i = 0, i < count, ++i {
+                if fds(i).revents == 0 continue;
+                var kind: Int = kinds(i);
+                if kind == -1 {
+                    handleSignals();
+                } else if kind == -2 {
+                    handleWatchEvents();
+                } else if kind == -3 || kind == -4 {
+                    var process: SrdRef[ManagedProcess] = polledLoad;
+                    if kind == -4 process = polledApp;
+                    if isTracked(process.obj) && process.channel.isOpen() handleProcessInput(process);
+                } else {
+                    def entry: ref[ExternalFd](externalList(kind));
+                    // Skip a descriptor that was removed by an earlier handler.
+                    var j: ArchInt;
+                    for j = 0, j < externalFds.getLength(), ++j {
+                        if externalFds(j).fd == entry.fd break;
+                    }
+                    if j < externalFds.getLength() entry.callback(entry.fd);
+                }
+                if stopRequested && external break;
+            }
+        }
+        reapChildren();
+    }
+
+    func runLoop() {
+        while !stopRequested and !inWorker {
+            pollOnce(getPollTimeout(), true);
+            checkTimers();
+        }
+    }
+
+    // Stops the app, giving it `stopTimeout` milliseconds before killing it.
+    func shutdown() {
+        log("Stopping.");
+        stopWatcher();
+        cancelLoad();
+        if !currentApp.isNull() stopApp(currentApp.obj);
+        while !currentApp.isNull() {
+            pollOnce(50, false);
+            checkTimers();
+        }
+        // Nothing reads the signal pipe anymore, so let signals end the process again, e.g. if `onStopped` hangs.
+        Posix.signal(Posix.SIGHUP, Posix.SIG_DFL);
+        Posix.signal(Posix.SIGTERM, Posix.SIG_DFL);
+        Posix.signal(Posix.SIGINT, Posix.SIG_DFL);
+    }
+}

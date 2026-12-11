@@ -1,0 +1,72 @@
+/**
+ * @file Sources/worker.alusus
+ * The worker side: a worker is forked from the front process for each load, and `start` returns in it, so the
+ * program continues loading. At `ready()` the worker becomes the app.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+@merge module Restarter {
+    var inWorker: Bool;
+    var readyCalled: Bool;
+    // The worker's end of its channel to the front process.
+    var appChannel: Channel;
+
+    func exitProcess(code: Int) {
+        Posix.flush(0);
+        Posix.exitNow(code);
+    }
+
+    // Sends `appReady`, with the library files the load imported, and waits for the front process to let the app
+    // continue. Exits if the front process is gone.
+    func waitForContinue() {
+        var files: Array[String] = getLibraryFiles();
+        var libraries: String;
+        for i: ArchInt = 0, i < files.getLength(), ++i {
+            if i > 0 libraries += "\n";
+            libraries += files(i);
+        }
+        if !appChannel.sendControl(Command.APP_READY, libraries) exitProcess(0);
+        def message: Message;
+        while appChannel.read(message) {
+            if message.kind == MessageKind.CONTROL and message.command == Command.CONTINUE return;
+        }
+        exitProcess(0);
+    }
+
+    // Called by the app when it's loaded, just before it starts serving: after all of its definitions and imports,
+    // and before it opens ports, starts threads, or takes locks. Waits until the previous app has stopped, and
+    // returns. Does nothing when the program isn't running under Restarter, or if it was already called.
+    //
+    // A worker that ends without calling `ready()`, even with exit code 0, is a failed load.
+    func ready() {
+        if !inWorker || readyCalled return;
+        readyCalled = true;
+        // The output of the load isn't lost if the app is killed later.
+        Posix.flush(0);
+        waitForContinue();
+    }
+
+    // The app's channel to the front process, for exchanging data messages with it after `ready()` returns. Messages
+    // the front process sends with `send` are read with `receive`, which returns false once the front process is
+    // gone. Only valid in a worker.
+    func getChannel(): ref[Channel] {
+        return appChannel;
+    }
+}

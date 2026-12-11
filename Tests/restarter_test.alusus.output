@@ -1,0 +1,16 @@
+Step 0 (ok): appStarted data(ok: ping)
+Step 1 (ok): appExited(STOPPED) appStarted data(ok: ping)
+  The app was offline for less than a second: yes
+Step 2 (crash-before): data(ok: ping) loadFailed(CRASHED)
+Step 3 (hang): data(ok: ping) loadFailed(TIMEOUT)
+Step 4 (exit-before): data(ok: ping) loadFailed(CRASHED)
+Step 5 (restart-during-load): appExited(STOPPED) appStarted data(ok: ping)
+Step 6 (ignore-term): appExited(STOPPED) appStarted data(ignore-term: ping)
+Step 7 (ok): appExited(STOPPED) appStarted data(ok: ping)
+Step 8 (crash-after): appExited(EXITED) appExited(STOPPED) appStarted loadFailed(APP_CRASHED)
+Step 9 (ok): appStarted data(ok: ping)
+Step 10 (stop-on-failure): appExited(STOPPED) loadFailed(CRASHED)
+Step 11 (ok): appStarted data(ok: ping)
+Stopping.
+Events after stopping: appExited(STOPPED)
+Processes left: 0

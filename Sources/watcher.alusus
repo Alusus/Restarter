@@ -1,0 +1,181 @@
+/**
+ * @file Sources/watcher.alusus
+ * Watches the project's folders for changes with inotify, and schedules a restart when a watched file changes.
+ * inotify doesn't watch subfolders, so every folder gets its own watch, including folders created later.
+ * Watching is only supported on Linux.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+import "Srl/Memory";
+
+@merge module Restarter {
+    class Watch {
+        def wd: Int;
+        // The folder's path, with a trailing slash.
+        def dir: String;
+
+        handler this~init() {}
+        handler this~init(other: ref[Watch]) this = other;
+        handler this = ref[Watch] {
+            this.wd = value.wd;
+            this.dir = value.dir;
+        }
+    }
+
+    var watcherFd: Int = -1;
+    var watches: Array[Watch];
+    var watchIgnoredDirs: Array[String];
+
+    func isWatchIgnored(dir: ref[String]): Bool {
+        if isPathUnder(dir, libraryDirs) return true;
+        return isPathUnder(dir, watchIgnoredDirs);
+    }
+
+    // Adds watches to a folder and its subfolders, skipping hidden and ignored ones.
+    func watchTree(dir: ref[String]) {
+        if isWatchIgnored(dir) return;
+        var mask: Int = Posix.IN_CLOSE_WRITE | Posix.IN_MOVED_TO | Posix.IN_MOVED_FROM | Posix.IN_CREATE
+            | Posix.IN_DELETE | Posix.IN_ONLYDIR;
+        var wd: Int = Posix.inotifyAddWatch(watcherFd, dir.buf, mask~cast[Word[32]]);
+        if wd < 0 return;
+        for i: ArchInt = 0, i < watches.getLength(), ++i {
+            // Already watched. Watching a folder again returns the same descriptor.
+            if watches(i).wd == wd return;
+        }
+        def watch: Watch;
+        watch.wd = wd;
+        watch.dir = dir;
+        watches.add(watch);
+
+        var names: ptr[Fs.FileNames] = Fs.readDir(dir.buf);
+        if names == 0 return;
+        for j: Int = 0, j < names~cnt.count, ++j {
+            var name: CharsPtr = names~cnt.names(j)~ptr;
+            if name~cnt(0) == '.' continue;
+            var path: String = dir + name;
+            if Fs.isDir(path.buf) watchTree(path + "/");
+        }
+        Memory.free(names);
+    }
+
+    func startWatcher() {
+        if !options.watch or options.projectDir.getLength() == 0 return;
+        watcherFd = Posix.inotifyInit(Posix.IN_NONBLOCK | Posix.IN_CLOEXEC);
+        if watcherFd < 0 {
+            log("Failed to start watching files.");
+            return;
+        }
+        watchIgnoredDirs.clear();
+        var i: ArchInt;
+        for i = 0, i < options.watchIgnoredDirs.getLength(), ++i {
+            watchIgnoredDirs.add(normalizeDir(options.watchIgnoredDirs(i), options.projectDir));
+        }
+        watchTree(options.projectDir);
+        for i = 0, i < options.watchExtraDirs.getLength(), ++i {
+            watchTree(normalizeDir(options.watchExtraDirs(i), options.projectDir));
+        }
+        log(String.format("Watching %i folders for changes", watches.getLength()~cast[Int]).buf);
+    }
+
+    func stopWatcher() {
+        if watcherFd != -1 Posix.close(watcherFd);
+        watcherFd = -1;
+        watches.clear();
+    }
+
+    func restartWatcher() {
+        stopWatcher();
+        startWatcher();
+    }
+
+    func isWatchedFile(name: ref[String]): Bool {
+        if options.watchExtensions.getLength() == 0 return true;
+        for i: ArchInt = 0, i < options.watchExtensions.getLength(), ++i {
+            if endsWith(name, options.watchExtensions(i).buf) return true;
+        }
+        return false;
+    }
+
+    func findWatch(wd: Int): ArchInt {
+        for i: ArchInt = 0, i < watches.getLength(), ++i {
+            if watches(i).wd == wd return i;
+        }
+        return -1;
+    }
+
+    // Reads the pending events and schedules a restart if a watched file changed.
+    func handleWatchEvents() {
+        var buf: array[Char, 65536];
+        var changed: String;
+        var launcherChanged: String;
+        while true {
+            var count: ArchInt = Posix.read(watcherFd, buf~ptr, 65536);
+            if count <= 0 break;
+            var offset: ArchInt = 0;
+            while offset + Posix.InotifyEvent~size <= count {
+                var event: ref[Posix.InotifyEvent](buf(offset)~ptr~cast[ptr[Posix.InotifyEvent]]~cnt);
+                var name: String;
+                if event.len > 0 name = (buf(offset)~ptr~cast[ArchInt] + Posix.InotifyEvent~size)~cast[CharsPtr];
+                offset += Posix.InotifyEvent~size + event.len~cast[ArchInt];
+
+                if (event.mask & Posix.IN_Q_OVERFLOW) != 0 {
+                    changed = "(too many changes)";
+                    continue;
+                }
+                var index: ArchInt = findWatch(event.wd);
+                if index == -1 continue;
+                if (event.mask & Posix.IN_IGNORED) != 0 {
+                    watches.remove(index);
+                    continue;
+                }
+                var path: String = watches(index).dir + name;
+                if (event.mask & Posix.IN_ISDIR) != 0 {
+                    if (event.mask & (Posix.IN_CREATE | Posix.IN_MOVED_TO)) != 0 and name(0) != '.' {
+                        watchTree(path + "/");
+                    }
+                    continue;
+                }
+                if name.getLength() > 0 and name(0) != '.' and isWatchedFile(name) {
+                    var empty: String;
+                    if isLauncherFile(normalizeFile(path, empty)) {
+                        launcherChanged = path;
+                    } else {
+                        changed = path;
+                    }
+                }
+            }
+        }
+        if launcherChanged.getLength() > 0 {
+            if options.reexecOnLauncherChange {
+                log(String.format("Changed: %s", launcherChanged.buf).buf);
+                requestReexec();
+                return;
+            }
+            log(String.format(
+                "Changed: %s, which was loaded before start() was called. Restart to apply the change.",
+                launcherChanged.buf
+            ).buf);
+        }
+        if changed.getLength() > 0 {
+            log(String.format("Changed: %s", changed.buf).buf);
+            requestRestart();
+        }
+    }
+}

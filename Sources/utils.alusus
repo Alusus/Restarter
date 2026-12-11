@@ -1,0 +1,118 @@
+/**
+ * @file Sources/utils.alusus
+ * Miscellaneous utility functions.
+ *
+ * @copyright Copyright (C) 2026 Sarmad Khalid Abdullah
+ *
+ * This file is part of Alusus Restarter library.
+ *
+ * This library is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU Lesser General Public
+ * License as published by the Free Software Foundation; either
+ * version 3 of the License, or (at your option) any later version.
+ *
+ * This library is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+ * Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public
+ * License along with this library; if not, see <https://www.gnu.org/licenses/>.
+ */
+//==============================================================================
+
+@merge module Restarter {
+    // TODO: Use Logger library instead.
+    func log(message: CharsPtr) {
+        Console.print("[%s %i] %s\n", options.logName.buf, Posix.getpid(), message);
+        Posix.flush(0);
+    }
+
+    // Milliseconds from an arbitrary starting point, unaffected by changes to the system clock.
+    func getTime(): Int[64] {
+        var time: Posix.TimeSpec;
+        Posix.getClockTime(Posix.CLOCK_MONOTONIC, time~ptr);
+        return time.sec * 1000 + time.nsec / 1000000;
+    }
+
+    func isLinux(): Bool {
+        return String.compare(Process.platform, "linux") == 0;
+    }
+
+    func startsWith(str: ref[String], prefix: CharsPtr): Bool {
+        return String.compare(str.buf, prefix, String.getLength(prefix)) == 0;
+    }
+
+    func endsWith(str: ref[String], suffix: CharsPtr): Bool {
+        var length: ArchInt = str.getLength();
+        var suffixLength: ArchInt = String.getLength(suffix);
+        if suffixLength > length return false;
+        return String.compare(str.buf~cnt(length - suffixLength)~ptr~cast[CharsPtr], suffix) == 0;
+    }
+
+    //==========================================================================
+    // Paths
+
+    func isSourceFile(path: ref[String]): Bool {
+        return endsWith(path, ".alusus") or endsWith(path, ".أسس");
+    }
+
+    // Returns the absolute form of a file's path. A relative path is relative to `base`, or to the current folder if
+    // `base` is empty.
+    func normalizeFile(path: ref[String], base: ref[String]): String {
+        var result: String = path;
+        if !startsWith(result, "/") and base.getLength() > 0 result = base + result;
+        var buf: array[Char, 4096];
+        if Fs.getAbsolutePath(result.buf, buf~ptr) != 0 result = String(buf~ptr);
+        return result;
+    }
+
+    // Like `normalizeFile`, for a folder, with a trailing slash.
+    func normalizeDir(path: ref[String], base: ref[String]): String {
+        var result: String = normalizeFile(path, base);
+        if !endsWith(result, "/") result += "/";
+        return result;
+    }
+
+    func isPathUnder(path: ref[String], dirs: ref[Array[String]]): Bool {
+        for i: ArchInt = 0, i < dirs.getLength(), ++i {
+            if startsWith(path, dirs(i).buf) return true;
+        }
+        return false;
+    }
+
+    // Sets the project's folder. Can be called before `start`, or later, when the folder is only known after
+    // starting.
+    func setProjectDir(dir: ref[String]) {
+        if dir.getLength() == 0 {
+            options.projectDir = String();
+            libraryDirs.clear();
+            return;
+        }
+        var empty: String;
+        options.projectDir = normalizeDir(dir, empty);
+        libraryDirs.clear();
+        libraryDirs.add(options.projectDir + ".apm/");
+        for i: ArchInt = 0, i < options.libraryExtraDirs.getLength(), ++i {
+            libraryDirs.add(normalizeDir(options.libraryExtraDirs(i), options.projectDir));
+        }
+        if started restartWatcher();
+    }
+
+    // Whether a file is part of the project, rather than a library.
+    func isProjectFile(path: ref[String]): Bool {
+        if options.projectDir.getLength() == 0 return false;
+        if !startsWith(path, options.projectDir.buf) return false;
+        return !isPathUnder(path, libraryDirs);
+    }
+
+    // The imported source files that aren't project files.
+    func getLibraryFiles(): Array[String] {
+        var result: Array[String];
+        var files: Array[String] = Core.getImportedFiles();
+        for i: ArchInt = 0, i < files.getLength(), ++i {
+            if !isProjectFile(files(i)) && isSourceFile(files(i)) result.add(files(i));
+        }
+        return result;
+    }
+}
