@@ -32,7 +32,7 @@ import "Srl/refs";
 import "closure";
 import "compiler";
 import "Apm";
-Apm.importPackage("Alusus/Posix@0.1");
+Apm.importPackage("Alusus/Posix@1.0");
 
 module Restarter {
     use Srl;

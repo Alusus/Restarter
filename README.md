@@ -22,7 +22,7 @@ them.
 
 ```
 import "Apm";
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Restarter@1.0");
 ```
 
 ## Example
@@ -31,7 +31,7 @@ A script that runs `app.alusus` and restarts it when a source file in the folder
 
 ```
 import "Apm";
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Restarter@1.0");
 
 func start {
     def options: Restarter.Options;
@@ -51,7 +51,7 @@ The app calls `Restarter.ready()` once it's loaded, just before it starts servin
 
 ```
 import "Apm";
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Restarter@1.0");
 
 // Definitions, imports, and anything that doesn't need exclusive access.
 ...
@@ -71,8 +71,8 @@ then start it from there:
 ```
 cd Examples/restart_app
 mkdir -p .apm/Alusus
-ln -s "$(readlink -f ../../.apm/Alusus/Posix@0.1)" .apm/Alusus/Posix@0.1   # or wherever Posix is
-ln -s "$(pwd)/../.." .apm/Alusus/Restarter@0.1
+ln -s "$(readlink -f ../../.apm/Alusus/Posix@1.0)" .apm/Alusus/Posix@1.0   # or wherever Posix is
+ln -s "$(pwd)/../.." .apm/Alusus/Restarter@1.0
 alusus start.alusus
 ```
 
@@ -265,7 +265,7 @@ In the front process:
 | `stop()` | Makes `start` stop every process and return. |
 | `stopApp(app: ref[ManagedProcess])` | Asks an app to stop with `SIGTERM`, and kills it if it doesn't within `stopTimeout`. |
 | `send(app: ref[ManagedProcess], message: ref[String]): Bool` | Sends a data message to a running app. |
-| `getCurrentApp(): SrdRef[ManagedProcess]` | The running app, or a null reference. It's still set while the app is being stopped. |
+| `getCurrentApp(): SRef[ManagedProcess]` | The running app, or a null reference. It's still set while the app is being stopped. |
 | `isLoading(): Bool` | Whether a load is in progress or scheduled. |
 | `isStopping(): Bool` | Whether the front process is stopping. |
 | `addFd(fd: Int, handler: closure (fd: Int))` | Calls the handler when the descriptor is readable or closed. The descriptor is closed in workers. |
@@ -317,7 +317,7 @@ Run it from the library's root folder, with the library itself linked into `.apm
 
 ```
 mkdir -p .apm/Alusus
-ln -s "$(pwd)" .apm/Alusus/Restarter@0.1
+ln -s "$(pwd)" .apm/Alusus/Restarter@1.0
 alusus Tests/restarter_test.alusus 2>&1 | grep -v '^\[test ' | diff Tests/restarter_test.alusus.output -
 alusus Tests/launcher_test.alusus 2>&1 | grep -v '^\[test ' | diff Tests/launcher_test.alusus.output -
 ```

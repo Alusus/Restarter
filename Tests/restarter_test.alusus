@@ -8,8 +8,8 @@ import "Srl/Array";
 import "Srl/Fs";
 import "closure";
 import "Apm";
-Apm.importPackage("Alusus/Posix@0.1");
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Posix@1.0");
+Apm.importPackage("Alusus/Restarter@1.0");
 use Srl;
 
 module RestarterTest {
@@ -39,7 +39,7 @@ module RestarterTest {
     // Whether there's no load, and the app, if any, isn't stopping.
     func isSettled(): Bool {
         if Restarter.isLoading() return false;
-        var app: SrdRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
+        var app: SRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
         return app.isNull() || !app.stopping;
     }
 
@@ -125,7 +125,7 @@ module RestarterTest {
             check();
             return;
         }
-        var app: SrdRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
+        var app: SRef[Restarter.ManagedProcess] = Restarter.getCurrentApp();
         if app.isNull() {
             finishStep();
             return;

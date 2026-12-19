@@ -24,7 +24,7 @@
 
 ```
 اشمل "مـحا"؛
-مـحا.اشمل_حزمة("Alusus/Restarter@0.1"، "مـعيد_تشغيل.أسس")؛
+مـحا.اشمل_حزمة("Alusus/Restarter@1.0"، "مـعيد_تشغيل.أسس")؛
 ```
 
 <div dir=rtl>
@@ -37,7 +37,7 @@
 
 ```
 اشمل "مـحا"؛
-مـحا.اشمل_حزمة("Alusus/Restarter@0.1"، "مـعيد_تشغيل.أسس")؛
+مـحا.اشمل_حزمة("Alusus/Restarter@1.0"، "مـعيد_تشغيل.أسس")؛
 
 دالة ابدأ {
     عرف خيارات: مـعيد_تشغيل.خـيارات؛
@@ -60,7 +60,7 @@
 
 ```
 اشمل "مـحا"؛
-مـحا.اشمل_حزمة("Alusus/Restarter@0.1"، "مـعيد_تشغيل.أسس")؛
+مـحا.اشمل_حزمة("Alusus/Restarter@1.0"، "مـعيد_تشغيل.أسس")؛
 
 // التعريفات والاشتمالات وكل ما لا يحتاج وصولا حصريا.
 ...
@@ -83,8 +83,8 @@
 ```
 cd Examples/إعادة_تشغيل_تطبيق
 mkdir -p .apm/Alusus
-ln -s <مسار بوسكس> .apm/Alusus/Posix@0.1
-ln -s "$(pwd)/../.." .apm/Alusus/Restarter@0.1
+ln -s <مسار بوسكس> .apm/Alusus/Posix@1.0
+ln -s "$(pwd)/../.." .apm/Alusus/Restarter@1.0
 alusus ابدأ.أسس
 ```
 
@@ -340,7 +340,7 @@ Command: <الأمر>          (رسائل التحكم فقط)
 
 ```
 mkdir -p .apm/Alusus
-ln -s "$(pwd)" .apm/Alusus/Restarter@0.1
+ln -s "$(pwd)" .apm/Alusus/Restarter@1.0
 alusus Tests/restarter_test.alusus 2>&1 | grep -v '^\[test ' | diff Tests/restarter_test.alusus.output -
 alusus Tests/launcher_test.alusus 2>&1 | grep -v '^\[test ' | diff Tests/launcher_test.alusus.output -
 ```

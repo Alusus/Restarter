@@ -4,7 +4,7 @@
 import "Srl/Console";
 import "Srl/System";
 import "Apm";
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Restarter@1.0");
 use Srl;
 
 module App {

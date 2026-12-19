@@ -7,8 +7,8 @@ import "Srl/String";
 import "Srl/Fs";
 import "Srl/System";
 import "Apm";
-Apm.importPackage("Alusus/Posix@0.1");
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Posix@1.0");
+Apm.importPackage("Alusus/Restarter@1.0");
 use Srl;
 
 module TestApp {

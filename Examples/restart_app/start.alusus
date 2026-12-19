@@ -4,7 +4,7 @@
 // to this file runs it again from the start.
 
 import "Apm";
-Apm.importPackage("Alusus/Restarter@0.1");
+Apm.importPackage("Alusus/Restarter@1.0");
 
 func start {
     def options: Restarter.Options;
